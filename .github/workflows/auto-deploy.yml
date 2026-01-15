@@ -1,0 +1,225 @@
+name: Auto Deploy Any Repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: 'GitHub Repository URL (e.g., https://github.com/username/repo)'
+        required: true
+        type: string
+      repo_owner:
+        description: 'Repository Owner/Username'
+        required: true
+        type: string
+      bucket_name:
+        description: 'S3 Bucket Name (must be unique, lowercase, no underscores)'
+        required: true
+        type: string
+
+env:
+  AWS_REGION: us-east-1
+  TERRAFORM_VERSION: 1.6.0
+
+jobs:
+  deploy:
+    name: Smart Deploy
+    runs-on: ubuntu-latest
+    
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout this repo (for Terraform configs)
+        uses: actions/checkout@v4
+
+      - name: Clone target repository
+        run: |
+          echo "📥 Cloning repository: ${{ github.event.inputs.repo_url }}"
+          git clone ${{ github.event.inputs.repo_url }} target-repo
+          cd target-repo
+          ls -la
+
+      - name: Detect build type and prepare files
+        id: detect
+        run: |
+          cd target-repo
+          
+          echo "🔍 Detecting project type..."
+          
+          # Check if package.json exists (npm project)
+          if [ -f "package.json" ]; then
+            echo "build_type=npm" >> $GITHUB_OUTPUT
+            echo "✅ Detected: NPM project (will run npm build)"
+            
+            # Check for build directory in package.json
+            BUILD_DIR=$(node -e "const pkg=require('./package.json'); console.log(pkg.scripts?.build ? 'yes' : 'no')")
+            
+            if [ "$BUILD_DIR" = "yes" ]; then
+              echo "has_build_script=true" >> $GITHUB_OUTPUT
+            else
+              echo "has_build_script=false" >> $GITHUB_OUTPUT
+              echo "⚠️  No build script found in package.json"
+            fi
+          else
+            echo "build_type=static" >> $GITHUB_OUTPUT
+            echo "✅ Detected: Static HTML project (no build needed)"
+          fi
+          
+          # Check for common output directories
+          if [ -d "dist" ]; then
+            echo "output_dir=dist" >> $GITHUB_OUTPUT
+          elif [ -d "build" ]; then
+            echo "output_dir=build" >> $GITHUB_OUTPUT
+          elif [ -d "public" ]; then
+            echo "output_dir=public" >> $GITHUB_OUTPUT
+          else
+            echo "output_dir=." >> $GITHUB_OUTPUT
+          fi
+
+      - name: Setup Node.js (if npm project)
+        if: steps.detect.outputs.build_type == 'npm'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install dependencies (if npm project)
+        if: steps.detect.outputs.build_type == 'npm' && steps.detect.outputs.has_build_script == 'true'
+        run: |
+          cd target-repo
+          echo "📦 Installing dependencies..."
+          npm install
+
+      - name: Build project (if npm project)
+        if: steps.detect.outputs.build_type == 'npm' && steps.detect.outputs.has_build_script == 'true'
+        run: |
+          cd target-repo
+          echo "🔨 Building project..."
+          npm run build
+
+      - name: Identify deployment directory
+        id: deploy-dir
+        run: |
+          cd target-repo
+          
+          if [ "${{ steps.detect.outputs.build_type }}" = "npm" ]; then
+            # For NPM projects, use detected output directory
+            OUTPUT_DIR="${{ steps.detect.outputs.output_dir }}"
+            
+            if [ "$OUTPUT_DIR" = "." ]; then
+              # No build dir found, check common locations
+              if [ -d "dist" ]; then
+                OUTPUT_DIR="dist"
+              elif [ -d "build" ]; then
+                OUTPUT_DIR="build"
+              elif [ -d "out" ]; then
+                OUTPUT_DIR="out"
+              else
+                echo "❌ Error: Could not find build output directory"
+                exit 1
+              fi
+            fi
+            
+            echo "deploy_dir=$OUTPUT_DIR" >> $GITHUB_OUTPUT
+            echo "📁 Will deploy from: $OUTPUT_DIR"
+            ls -la $OUTPUT_DIR
+          else
+            # Static site - deploy from root
+            echo "deploy_dir=." >> $GITHUB_OUTPUT
+            echo "📁 Will deploy from: root directory"
+            ls -la
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Create terraform.tfvars
+        run: |
+          cd auto-deploy-service/terraform
+          cat > terraform.tfvars <<EOF
+          aws_region  = "${{ env.AWS_REGION }}"
+          project_name = "${{ github.event.inputs.repo_owner }}-deploy"
+          bucket_name = "${{ github.event.inputs.bucket_name }}"
+          cloudfront_price_class = "PriceClass_100"
+          EOF
+          cat terraform.tfvars
+
+      - name: Terraform Init
+        working-directory: ./auto-deploy-service/terraform
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: ./auto-deploy-service/terraform
+        run: terraform plan -out=tfplan
+
+      - name: Terraform Apply
+        working-directory: ./auto-deploy-service/terraform
+        run: terraform apply -auto-approve tfplan
+
+      - name: Get Terraform Outputs
+        id: tf-outputs
+        working-directory: ./auto-deploy-service/terraform
+        run: |
+          echo "bucket_name=$(terraform output -raw s3_bucket_name)" >> $GITHUB_OUTPUT
+          echo "distribution_id=$(terraform output -raw cloudfront_distribution_id)" >> $GITHUB_OUTPUT
+          echo "website_url=$(terraform output -raw website_url)" >> $GITHUB_OUTPUT
+
+      - name: Upload files to S3
+        run: |
+          cd target-repo/${{ steps.deploy-dir.outputs.deploy_dir }}
+          
+          echo "📤 Uploading files to S3..."
+          
+          # Upload all files except HTML with long cache
+          aws s3 sync . s3://${{ steps.tf-outputs.outputs.bucket_name }} \
+            --delete \
+            --cache-control "public, max-age=31536000, immutable" \
+            --exclude "*.html" \
+            --exclude "*.json"
+          
+          # Upload HTML and JSON files with no cache
+          aws s3 sync . s3://${{ steps.tf-outputs.outputs.bucket_name }} \
+            --cache-control "public, max-age=0, must-revalidate" \
+            --exclude "*" \
+            --include "*.html" \
+            --include "*.json"
+          
+          echo "✅ Upload complete!"
+
+      - name: Invalidate CloudFront Cache
+        run: |
+          echo "🔄 Invalidating CloudFront cache..."
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ steps.tf-outputs.outputs.distribution_id }} \
+            --paths "/*"
+          echo "✅ Cache invalidated!"
+
+      - name: Deployment Summary
+        run: |
+          echo "## 🚀 Deployment Successful!" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📊 Repository Details" >> $GITHUB_STEP_SUMMARY
+          echo "- **Repository:** ${{ github.event.inputs.repo_url }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Owner:** ${{ github.event.inputs.repo_owner }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Build Type:** ${{ steps.detect.outputs.build_type }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deploy Directory:** ${{ steps.deploy-dir.outputs.deploy_dir }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### ☁️  AWS Resources" >> $GITHUB_STEP_SUMMARY
+          echo "- **S3 Bucket:** \`${{ steps.tf-outputs.outputs.bucket_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **CloudFront ID:** \`${{ steps.tf-outputs.outputs.distribution_id }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🌐 Live Website" >> $GITHUB_STEP_SUMMARY
+          echo "**${{ steps.tf-outputs.outputs.website_url }}**" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "⏰ **Deployed at:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ Your website is now live!" >> $GITHUB_STEP_SUMMARY
